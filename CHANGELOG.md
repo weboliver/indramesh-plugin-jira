@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-11-16
+
+### Changed
+
+- The pull writes an object's values in one Core unit of work and its references in a second one: one commit per object in the object pass and one per object in the reference pass, instead of one commit per value. The two passes cannot be merged — references resolve only after every page of every selected type has a linked Core object.
+- A failing object is skipped as a whole and retried on the next run: one skip row is committed on its own, and nothing from that object is staged in the page transaction.
+- An unchanged linked object no longer receives a per-run `UPDATE` audit row or an `Updated` bump; its values and references converge without a write.
+- The plugin now requires IndraMesh Core 1.0.2 or later, while `api_version` stays `1.0.0`.
+
 ## [1.0.1] - 2026-11-09
 
 ### Security

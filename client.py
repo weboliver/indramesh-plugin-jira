@@ -336,18 +336,33 @@ class JiraPullClient:
         """The COMPLETE current Jira object-id inventory for one type (293-05).
 
         This is the only deletion authority (D-04, T-293-05-02): it fetches the
-        unfiltered object-type list — never the incremental IQL result and never
-        a locally filtered page — with validated ids and a forward-progress check
-        so a stalled or malformed page can never masquerade as an empty type.
+        unfiltered object-type list — never the incremental IQL result and never a
+        locally filtered page — with validated ids and a forward-progress check so
+        a stalled or malformed page can never masquerade as an empty type.
+
+        Only an EMPTY page ends the read, and the page is addressed with
+        ``start`` + ``limit`` — the only two keys this endpoint reads (measured
+        2026-11-16 against Assets 21.3.6, 60-object type: start=0/25/50 returned
+        25/25/10 distinct rows, start=75 returned none; ``page``, ``pageNumber``,
+        ``resultsPerPage``, ``maxResults``, ``pageSize``, ``size``, ``perPage``,
+        ``offset``, ``startIndex``, ``startAt``, ``firstRow`` and ``skip`` were all
+        ignored and every "page" answered the same first rows; ``resultsPerPage``
+        — the key this method used to send — made the server fall back to its
+        default 25 rows). Because this list is the deletion authority, the old
+        ``resultsPerPage`` + short-page stop handed the pull a 25-id inventory and
+        it deleted the objects it had just created beyond that page — 1200 created,
+        1125 deleted on a 3 x 400 fixture.
         """
         if page_size < 1:
             raise ValueError("page_size must be positive")
         path = OBJECTTYPE_OBJECTS_PATH.format(jira_type_id=jira_type_id)
         object_ids: set[str] = set()
-        page = 1
+        start = 0
+        page = 0
         while True:
+            page += 1
             objects = await self._post(
-                path, json={"page": page, "resultsPerPage": page_size}
+                path, json={"start": start, "limit": page_size}
             )
             if objects is None or not isinstance(objects, list):
                 raise JiraPullApiError(
@@ -362,14 +377,14 @@ class JiraPullClient:
                 page_ids.add(str(obj["id"]))
             if not objects:
                 return object_ids
-            if len(objects) == page_size and not page_ids.difference(object_ids):
+            # A short page proves nothing — only an empty one does. A non-empty page
+            # with no new id is a stall, never the end of the type.
+            if not page_ids.difference(object_ids):
                 raise JiraPullApiError(
                     502, "Jira object-type list pagination did not advance"
                 )
             object_ids.update(page_ids)
-            if len(objects) < page_size:
-                return object_ids
-            page += 1
+            start += len(objects)
             if page > _MAX_INVENTORY_PAGES:
                 raise JiraPullApiError(
                     502, "Jira object-type list pagination exceeded its bound"
