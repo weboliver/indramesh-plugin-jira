@@ -16,45 +16,41 @@ SQL write). Plugin-owned tables are read through the Core-provided session.
 """
 
 import logging
+import os
 import uuid
 from collections import defaultdict
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 from sqlalchemy import text
 
 from indramesh.sdk import (
+    OBJECT_CHANGES_OPERATION_LIMIT,
     CoreDataConflict,
     CoreDataError,
+    ObjectChangesApply,
     ObjectCreate,
-    ObjectRefCreate,
+    ObjectRefOp,
     ObjectTypeAttributeCreate,
     ObjectTypeAttributeUpdate,
     ObjectTypeCreate,
     ObjectTypeUpdate,
-    ObjectUpdate,
-    ObjectValueCreate,
-    ObjectValueUpdate,
+    ObjectValueOp,
     PluginTaskError,
     ReferenceTypeCreate,
     SchemaCreate,
     StatusCreate,
     TaskStatus,
-    create_object,
-    create_object_ref,
+    apply_object_changes,
     create_object_type,
     create_object_type_attribute,
-    create_object_value,
     create_reference_type,
     create_schema,
     create_status,
     delete_object,
-    delete_object_ref,
-    delete_object_value,
-    update_object,
     update_object_type,
     update_object_type_attribute,
-    update_object_value,
 )
 
 from .adoption import require_adoptable_schema
@@ -107,6 +103,16 @@ from .wire import (
 # One bounded page read per linked ObjectType in this tracer (checkpoints and
 # multi-page walks land in later plans).
 _PULL_PAGE_LIMIT = 50
+
+# Crash-replay kill switch (331-04). A real process death between the Core
+# object commit and the plugin page commit cannot be injected in-process — a
+# ``finally`` would run, a ``commit_completed_page`` patch would leave the
+# session usable. The environment carries the only channel, and only the two
+# exact literals below are honoured; nothing else in the process can reach it
+# (never a task parameter, never ``plugin_parameters``, never the task row).
+# Test-only: production sets no such variable.
+_KILL_ENV = "INDRAMESH_JIRA_PULL_KILL_AFTER"
+_KILL_EXIT_CODE = 9
 logger = logging.getLogger(__name__)
 
 _CONNECTION_SQL = text(
@@ -602,10 +608,14 @@ async def _record_skipped_entry(
     a run that cannot record why it skipped an entry must fail rather than look
     successful (T-293-08-03).
     """
-    reason = (
-        " ".join(fault.message.split())[:500]
-        if isinstance(fault, CoreDataError) else None
-    )
+    reason = None
+    if isinstance(fault, CoreDataError):
+        reason = " ".join(fault.message.split())[:500]
+    elif isinstance(fault, JiraPullItemError):
+        # D-08 (332.2): a per-item fault carries its own bounded sentence (a
+        # fixed message naming a limit, never payload text). Any other
+        # exception type still contributes no reason — never arbitrary text.
+        reason = " ".join(str(fault).split())[:500]
     safe_entity_type = " ".join(str(entity_type).split())[:50]
     safe_entity_id = (
         None if entity_id is None else " ".join(str(entity_id).split())[:100]
@@ -887,28 +897,40 @@ async def _load_ota_meta(session, ota_id, cache):
     return meta
 
 
-async def _sdk_create_value(ctx, object_id, ota_id, normalized):
-    typed, value, _ = normalized
-    created = await create_object_value(
-        ctx,
-        ObjectValueCreate(
-            object_id=object_id,
+def _append_create_value(value_ops, deferred_baselines, ota_id, normalized):
+    """Append one create operation; its baseline waits for the applied row id.
+
+    The op carries no object id: the composite fills the from-object from the
+    Object it resolved or created, so the merge can collect operations before a
+    new Object exists. ``deferred_baselines`` remembers the op's position, which
+    is how ``applied.value_ids`` binds the created row to its baseline later.
+    """
+    typed, value, repr_ = normalized
+    deferred_baselines.append((len(value_ops), repr_))
+    value_ops.append(
+        ObjectValueOp(
+            op="create",
             object_type_attribute_id=ota_id,
             **{typed: value},
-        ),
+        )
     )
-    return created.id
 
 
-async def _sdk_update_value(ctx, object_value_id, normalized):
+def _append_update_value(value_ops, object_value_id, normalized):
+    """Append one update operation for an already known ObjectValue row."""
     typed, value, _ = normalized
-    await update_object_value(
-        ctx, object_value_id, ObjectValueUpdate(**{typed: value})
+    value_ops.append(
+        ObjectValueOp(
+            op="update",
+            object_value_id=object_value_id,
+            **{typed: value},
+        )
     )
 
 
-async def _sdk_delete_value(ctx, object_value_id):
-    await delete_object_value(ctx, object_value_id)
+def _append_delete_value(value_ops, object_value_id):
+    """Append one delete operation for an already known ObjectValue row."""
+    value_ops.append(ObjectValueOp(op="delete", object_value_id=object_value_id))
 
 
 async def _normalize_attribute_values(
@@ -1004,15 +1026,25 @@ def _stage_matching_row_baselines(existing, normalized, staged_baselines):
 
 
 async def _converge_multi_value_rows(
-    ctx, *, object_id, ota_id, existing, normalized, staged_baselines, force=False
+    *,
+    ota_id,
+    existing,
+    normalized,
+    staged_baselines,
+    value_ops,
+    deferred_baselines,
+    force=False,
 ):
     """Converge local rows to the remote multiset by content (D-02).
 
-    Equal rows are kept, a reusable row is reused for a changed value through the
-    SDK, a missing value is created, and a surplus reusable row is deleted. At
-    ``both``/no-baseline only a synced row (``repr == baseline``) is reusable, so
-    a local-only row is never swept; at ``pull`` (``force``) Jira is authoritative
-    and every local row may be reused or removed.
+    Equal rows are kept, a reusable row is reused for a changed value, a missing
+    value is created, and a surplus reusable row is deleted. At ``both``/no-baseline
+    only a synced row (``repr == baseline``) is reusable, so a local-only row is
+    never swept; at ``pull`` (``force``) Jira is authoritative and every local row
+    may be reused or removed.
+
+    The act step only collects operations: the caller applies them in the
+    object's ONE composite call.
     """
     remaining = list(existing)
     unmatched = []
@@ -1035,13 +1067,12 @@ async def _converge_multi_value_rows(
     for item in unmatched:
         if reusable:
             row = reusable.pop(0)
-            await _sdk_update_value(ctx, row["id"], item)
+            _append_update_value(value_ops, row["id"], item)
             staged_baselines.append((row["id"], item[2]))
             continue
-        new_id = await _sdk_create_value(ctx, object_id, ota_id, item)
-        staged_baselines.append((new_id, item[2]))
+        _append_create_value(value_ops, deferred_baselines, ota_id, item)
     for row in reusable:
-        await _sdk_delete_value(ctx, row["id"])
+        _append_delete_value(value_ops, row["id"])
 
 
 def _collect_write_back(
@@ -1135,7 +1166,6 @@ async def _flush_write_back(ctx, session, state) -> None:
 
 
 async def _merge_attribute_group(
-    ctx,
     *,
     object_id,
     ota_id,
@@ -1145,6 +1175,8 @@ async def _merge_attribute_group(
     existing,
     staged_baselines,
     staged_conflicts,
+    value_ops,
+    deferred_baselines,
     incomplete=False,
     direction="both",
     attribute_baseline=None,
@@ -1158,6 +1190,11 @@ async def _merge_attribute_group(
     structure=None,
 ):
     """Apply the content-based three-way merge for one (object, attribute) group.
+
+    The decision is made exactly as before; the act step only collects explicit
+    operations into ``value_ops`` — the caller applies them in the object's ONE
+    composite call (D-01/D-02). A create's baseline is deferred by op position
+    (``deferred_baselines``) because its row id exists only after that call.
 
     Single-value attributes target the one existing row. Multi-value attributes
     merge as WHOLE SETS against the attribute baseline (D-02/WR-04): the local
@@ -1230,7 +1267,7 @@ async def _merge_attribute_group(
             if pending_row is None and strategy in ("prefer_remote", "prefer_local"):
                 # D-05/D-10: the Source default applies only to a NEW conflict.
                 if strategy == "prefer_remote":
-                    await _sdk_update_value(ctx, local["id"], remote)
+                    _append_update_value(value_ops, local["id"], remote)
                     staged_baselines.append((local["id"], remote_repr))
                     conflict["auto_resolve"] = True
                 else:
@@ -1251,15 +1288,14 @@ async def _merge_attribute_group(
         # APPLY
         if remote is None:
             if local is not None:
-                await _sdk_delete_value(ctx, local["id"])
+                _append_delete_value(value_ops, local["id"])
             if pending_row is not None:
                 _stage_closure(staged_closures, pending_row, "direction pull")
             return
         if local is None:
-            new_id = await _sdk_create_value(ctx, object_id, ota_id, remote)
-            staged_baselines.append((new_id, remote_repr))
+            _append_create_value(value_ops, deferred_baselines, ota_id, remote)
         else:
-            await _sdk_update_value(ctx, local["id"], remote)
+            _append_update_value(value_ops, local["id"], remote)
             staged_baselines.append((local["id"], remote_repr))
         if pending_row is not None:
             _stage_closure(staged_closures, pending_row, "direction pull")
@@ -1285,8 +1321,7 @@ async def _merge_attribute_group(
             if match is not None:
                 remaining.remove(match)
             else:
-                new_id = await _sdk_create_value(ctx, object_id, ota_id, item)
-                staged_baselines.append((new_id, item[2]))
+                _append_create_value(value_ops, deferred_baselines, ota_id, item)
         return
 
     local_set = canonical_set(row["repr"] for row in existing) if existing else None
@@ -1341,12 +1376,12 @@ async def _merge_attribute_group(
                 # Jira wins for the whole set: converge every local row (the
                 # conflict row below keeps the local snapshot, so nothing is lost).
                 await _converge_multi_value_rows(
-                    ctx,
-                    object_id=object_id,
                     ota_id=ota_id,
                     existing=existing,
                     normalized=normalized,
                     staged_baselines=staged_baselines,
+                    value_ops=value_ops,
+                    deferred_baselines=deferred_baselines,
                     force=True,
                 )
                 if remote_set is not None:
@@ -1368,12 +1403,12 @@ async def _merge_attribute_group(
         return
     # APPLY: converge the local rows to the remote multiset, then record it.
     await _converge_multi_value_rows(
-        ctx,
-        object_id=object_id,
         ota_id=ota_id,
         existing=existing,
         normalized=normalized,
         staged_baselines=staged_baselines,
+        value_ops=value_ops,
+        deferred_baselines=deferred_baselines,
         force=direction == "pull",
     )
     if remote_set is not None:
@@ -1382,8 +1417,40 @@ async def _merge_attribute_group(
         _stage_closure(staged_closures, pending_row, "direction pull")
 
 
+@dataclass
+class _ObjectBatch:
+    """One object's collected effects, staged until its composite call succeeds.
+
+    Every list is object-local: it reaches the page lists only after
+    ``apply_object_changes`` returned, so a rolled-back object leaves no
+    baseline, conflict or closure behind. ``value_ops`` is the request's
+    ``values`` list; a create's baseline is deferred by op position because the
+    created row id exists only after the call.
+    """
+
+    value_ops: list = field(default_factory=list)
+    deferred_baselines: list = field(default_factory=list)
+    baselines: list = field(default_factory=list)
+    conflicts: list = field(default_factory=list)
+    attribute_baselines: list = field(default_factory=list)
+    attribute_conflicts: list = field(default_factory=list)
+    closures: list = field(default_factory=list)
+    strategy_state: dict | None = None
+
+    def discard_effects(self) -> None:
+        """Drop every staged effect (a keyed replay applied nothing but the link)."""
+        for staged in (
+            self.baselines,
+            self.conflicts,
+            self.attribute_baselines,
+            self.attribute_conflicts,
+            self.closures,
+            self.deferred_baselines,
+        ):
+            staged.clear()
+
+
 async def _import_object_values(
-    ctx,
     session,
     store,
     *,
@@ -1393,25 +1460,26 @@ async def _import_object_values(
     schema_id,
     connection_id,
     ota_meta_cache,
-    staged_baselines,
-    staged_conflicts,
-    staged_attribute_baselines=None,
-    staged_attribute_conflicts=None,
-    staged_closures=None,
     source_strategy=None,
     client=None,
     task_id=None,
-):
-    """Import every mapped Jira attribute value for one object (293-04)."""
-    if staged_attribute_baselines is None:
-        staged_attribute_baselines = []
-    if staged_attribute_conflicts is None:
-        staged_attribute_conflicts = []
-    if staged_closures is None:
-        staged_closures = []
+) -> _ObjectBatch:
+    """Collect every mapped Jira attribute value for one object (293-04).
+
+    Nothing is written here: the merge appends ``ObjectValueOp`` entries to the
+    returned batch, and the caller applies them in the object's ONE
+    ``apply_object_changes`` call (D-01/D-05) together with the rename.
+
+    ``object_id`` is ``None`` on the create branch: a freshly created Object
+    carries no non-system value, no plugin baseline and no pending conflict, and
+    the three per-object reads would bind ``CAST('None' AS uuid)`` — so they are
+    skipped there and the staged effects carry the placeholder id that the
+    caller rewrites once the Object exists.
+    """
+    batch = _ObjectBatch()
     jira_attrs = entry.get("attributes")
     if not jira_attrs:
-        return
+        return batch
     if not isinstance(jira_attrs, list):
         # A single object's payload is malformed: a narrowly recoverable item
         # fault, not a systemic one — the page continues and the id is retried
@@ -1421,9 +1489,16 @@ async def _import_object_values(
             category="malformed_object_payload",
         )
 
-    existing_by_ota = await _load_existing_values(session, object_id, connection_id)
-    attribute_baselines = await load_attribute_baselines(session, object_id)
-    pending = await _load_pending_for_object(session, object_id)
+    if object_id is None:
+        existing_by_ota: dict = {}
+        attribute_baselines: dict = {}
+        pending: dict = {}
+    else:
+        existing_by_ota = await _load_existing_values(
+            session, object_id, connection_id
+        )
+        attribute_baselines = await load_attribute_baselines(session, object_id)
+        pending = await _load_pending_for_object(session, object_id) or {}
 
     # D-05: a Source default strategy applies only to conflicts NEWLY detected in
     # this run; the collection is flushed as ONE write-back PUT per object.
@@ -1438,11 +1513,14 @@ async def _import_object_values(
             "object_id": object_id,
             "connection_id": connection_id,
             "task_id": task_id,
-            "staged_baselines": staged_baselines,
-            "staged_attribute_baselines": staged_attribute_baselines,
+            # The write-back appends here, so these must be the OBJECT-local
+            # lists — the page lists only see them after the composite call.
+            "staged_baselines": batch.baselines,
+            "staged_attribute_baselines": batch.attribute_baselines,
             "status_jira_ids": store.status_jira_by_id,
             "metadata_jira_ids": set(),
         }
+    batch.strategy_state = strategy_state
 
     for jattr in jira_attrs:
         if not isinstance(jattr, dict):
@@ -1486,30 +1564,30 @@ async def _import_object_values(
             data_type, meta["structure"], raw_values, store, schema_id
         )
         await _merge_attribute_group(
-            ctx,
             object_id=object_id,
             ota_id=ota_id,
             data_type=data_type,
             maximum_cardinality=meta["maximum_cardinality"],
             normalized=normalized,
             existing=existing_by_ota.get(ota_id, []),
-            staged_baselines=staged_baselines,
-            staged_conflicts=staged_conflicts,
+            staged_baselines=batch.baselines,
+            staged_conflicts=batch.conflicts,
+            value_ops=batch.value_ops,
+            deferred_baselines=batch.deferred_baselines,
             incomplete=incomplete,
             direction=direction,
             attribute_baseline=attribute_baselines.get(ota_id),
             pending=pending,
-            staged_attribute_baselines=staged_attribute_baselines,
-            staged_attribute_conflicts=staged_attribute_conflicts,
-            staged_closures=staged_closures,
+            staged_attribute_baselines=batch.attribute_baselines,
+            staged_attribute_conflicts=batch.attribute_conflicts,
+            staged_closures=batch.closures,
             strategy=source_strategy,
             strategy_state=strategy_state,
             jira_attr_id=jira_attr_id,
             structure=meta["structure"],
         )
 
-    if strategy_state is not None and strategy_state["write_back"]:
-        await _flush_write_back(ctx, session, strategy_state)
+    return batch
 
 
 def _entry_has_pullable_attribute(store, entry, *, schema_id, jira_type_id) -> bool:
@@ -1539,6 +1617,74 @@ def _entry_has_pullable_attribute(store, entry, *, schema_id, jira_type_id) -> b
     return False
 
 
+def _rebind_object_id(batch, object_id) -> None:
+    """Replace the create branch's placeholder id in every staged effect.
+
+    ``_merge_attribute_group`` stages ``(object_id, ota_id, baseline_set)`` and
+    writes ``"object_id": object_id`` into conflict/closure dicts before the
+    Object exists. The lists are mutated in place because ``strategy_state``
+    holds references to them.
+    """
+    for staged in (batch.conflicts, batch.attribute_conflicts, batch.closures):
+        for item in staged:
+            if item.get("object_id") is None:
+                item["object_id"] = object_id
+    for index, (bound, ota_id, baseline_set) in enumerate(batch.attribute_baselines):
+        if bound is None:
+            batch.attribute_baselines[index] = (object_id, ota_id, baseline_set)
+
+
+def _stage_deferred_baselines(batch, applied) -> None:
+    """Bind each created row's baseline to its applied id, in request order.
+
+    ``AppliedObjectChanges.value_ids`` is positional against ``values``; a
+    ``None`` entry is a delete op or a keyed replay, and the replay's next run
+    converges from the link without a baseline.
+    """
+    for op_index, repr_ in batch.deferred_baselines:
+        value_id = applied.value_ids[op_index]
+        if value_id is None:
+            continue
+        batch.baselines.append((value_id, repr_))
+
+
+def _object_changes_request(**kwargs) -> ObjectChangesApply:
+    """Build one composite request, mapping its DTO bounds to a per-item fault.
+
+    The composite caps ``values``/``refs`` at ``OBJECT_CHANGES_OPERATION_LIMIT``
+    operations per field and the label at 500 characters. Every one of those
+    limits is fed from unvalidated Jira payload data, so an object outside them
+    must become ONE skippable item — a committed skip row, its id on the retry
+    list — instead of aborting the whole pull (T-331-06). A list-length failure
+    names the bound in the item message so the skip row says which limit it hit;
+    every other DTO failure keeps the generic sentence.
+    ``pydantic.ValidationError`` is a ``ValueError``.
+    """
+    try:
+        return ObjectChangesApply(**kwargs)
+    except ValueError as fault:
+        message = "The Jira object does not fit the Core write contract."
+        errors = getattr(fault, "errors", None)
+        if callable(errors):
+            for error in errors():
+                if error.get("type") != "too_long":
+                    continue
+                loc = error.get("loc") or ()
+                kind = loc[0] if loc else None
+                if kind in ("values", "refs"):
+                    message = (
+                        f"The Jira object needs more than "
+                        f"{OBJECT_CHANGES_OPERATION_LIMIT} {kind} operations per "
+                        f"object; the Core limit is "
+                        f"{OBJECT_CHANGES_OPERATION_LIMIT}."
+                    )
+                    break
+        raise JiraPullItemError(
+            message,
+            category="malformed_object_payload",
+        ) from None
+
+
 async def _process_entry(
     ctx,
     session,
@@ -1549,9 +1695,9 @@ async def _process_entry(
     new_links,
     page_baselines,
     page_conflicts,
-    page_attribute_baselines=None,
-    page_attribute_conflicts=None,
-    page_closures=None,
+    page_attribute_baselines,
+    page_attribute_conflicts,
+    page_closures,
     fresh_links,
     ota_meta_cache,
     schema_id,
@@ -1564,12 +1710,24 @@ async def _process_entry(
     client=None,
     task_id=None,
 ):
-    """Create/update one Jira object and import its values.
+    """Create/update one Jira object and import its values in ONE call.
 
-    Returns ``(object_id, created)`` or ``(None, False)`` when the entry carries
-    no usable identity/label. A ``CoreDataError`` (a single recoverable entity
-    fault) propagates to the caller's per-entry guard so the page can still
-    complete and the id is retried later (D-04/D-07).
+    The Object create (keyed) or rename and every value operation ride a single
+    ``apply_object_changes`` request (D-01/D-05), so the object and its content
+    commit together. Returns ``(object_id, created)`` or ``(None, False)`` when
+    the entry carries no usable identity/label. A ``CoreDataError`` (a single
+    recoverable entity fault) propagates to the caller's per-entry guard so the
+    page can still complete and the id is retried later (D-04/D-07).
+
+    The plugin-side effects (link, baselines, conflicts, closures) are buffered
+    object-locally and merged into the page only after the call succeeded, so a
+    rolled-back object leaves nothing behind. ``_flush_write_back`` runs after
+    the Core commit, never inside it (D-11).
+
+    A linked object whose values all converge and whose name is unchanged makes
+    no call at all: with no value operation and no pending rename there is
+    nothing to write, and an empty request would still commit and bump
+    ``Updated`` on every pull.
 
     ``fresh_links`` is the set of Jira ids linked earlier in THIS run (their link
     rows are staged for the page commit, not yet persisted). Such a binding is
@@ -1586,7 +1744,6 @@ async def _process_entry(
         return None, False
     label = _entry_label(entry)
     object_id = linked_objects.get(jira_key)
-    created = False
     # A linked Name follows its own direction even when Jira only returns the
     # top-level label (no label attribute entry). An unlinked Name stays local
     # under the existing type-direction policy.
@@ -1614,7 +1771,9 @@ async def _process_entry(
             break
     name_allowed = name_direction in ("pull", "both")
 
-    if object_id is None:
+    creating = object_id is None
+    name = None
+    if creating:
         if label is None:
             return None, False
         if not name_allowed and not _entry_has_pullable_attribute(
@@ -1622,20 +1781,6 @@ async def _process_entry(
         ):
             # Nothing on this surrogate object is pull-enabled: do not create it.
             return None, False
-        result = await create_object(
-            ctx,
-            ObjectCreate(
-                schema_id=schema_id,
-                object_type_id=object_type_id,
-                name=label,
-            ),
-            idempotency_key=_object_idempotency_key(source_id, jira_key),
-        )
-        object_id = result.id
-        linked_objects[jira_key] = object_id
-        new_links.append((object_id, jira_key))
-        fresh_links.add(jira_key)
-        created = bool(result.created)
     elif label is not None and name_allowed:
         if (
             jira_key not in fresh_links
@@ -1644,10 +1789,19 @@ async def _process_entry(
             raise PluginTaskError(
                 "The Jira object binding is stale for this Source."
             )
-        await update_object(ctx, object_id, ObjectUpdate(name=label))
+        # The rename rides the same call, and only when it changes something:
+        # an unchanged name would otherwise write an UPDATE audit row, an outbox
+        # row and an ``Updated`` bump on every pull (A3, D-10).
+        stored_name = (
+            await session.execute(
+                text("SELECT name FROM objects WHERE id = CAST(:id AS uuid)"),
+                {"id": str(object_id)},
+            )
+        ).scalar()
+        if stored_name != label:
+            name = label
 
-    await _import_object_values(
-        ctx,
+    batch = await _import_object_values(
         session,
         store,
         entry=entry,
@@ -1656,16 +1810,63 @@ async def _process_entry(
         schema_id=schema_id,
         connection_id=connection_id,
         ota_meta_cache=ota_meta_cache,
-        staged_baselines=page_baselines,
-        staged_conflicts=page_conflicts,
-        staged_attribute_baselines=page_attribute_baselines,
-        staged_attribute_conflicts=page_attribute_conflicts,
-        staged_closures=page_closures,
         source_strategy=source_strategy,
         client=client,
         task_id=task_id,
     )
-    return object_id, created
+
+    # One commit per object — and none at all for an unchanged, already linked
+    # object: an empty request would still commit, purge four caches and touch
+    # ``Updated`` on every pull. ``creating`` is the crash-replay case: an
+    # unlinked object must reach the composite even with no operations, because
+    # this call is what heals its link.
+    applied = None
+    if creating or batch.value_ops or name is not None:
+        if creating:
+            request = _object_changes_request(
+                create=ObjectCreate(
+                    schema_id=schema_id,
+                    object_type_id=object_type_id,
+                    name=label,
+                ),
+                idempotency_key=_object_idempotency_key(source_id, jira_key),
+                values=batch.value_ops,
+            )
+        else:
+            request = _object_changes_request(
+                object_id=object_id, name=name, values=batch.value_ops
+            )
+        applied = await apply_object_changes(ctx, request)
+
+    applied_id = applied.object_id if applied is not None else object_id
+
+    if creating and applied is not None and not applied.created:
+        # A keyed replay applied nothing, so every staged effect is dropped as a
+        # whole — a baseline for an object the local side only partially holds
+        # would make the next run read the gap as a local edit and freeze it.
+        # The link is exactly what is missing, and the next run converges from it.
+        batch.discard_effects()
+    else:
+        if applied is not None:
+            _rebind_object_id(batch, applied_id)
+            _stage_deferred_baselines(batch, applied)
+        state = batch.strategy_state
+        if state is not None and state["write_back"]:
+            # D-11: the write-back runs after the Core commit, never inside it.
+            state["object_id"] = applied_id
+            await _flush_write_back(ctx, session, state)
+
+    if creating:
+        linked_objects[jira_key] = applied_id
+        new_links.append((applied_id, jira_key))
+        fresh_links.add(jira_key)
+
+    page_baselines.extend(batch.baselines)
+    page_conflicts.extend(batch.conflicts)
+    page_attribute_baselines.extend(batch.attribute_baselines)
+    page_attribute_conflicts.extend(batch.attribute_conflicts)
+    page_closures.extend(batch.closures)
+    return applied_id, bool(applied is not None and applied.created)
 
 
 async def _discover_reference_types(
@@ -2288,6 +2489,7 @@ async def _apply_reference_group(
     staged_attribute_baselines=None,
     staged_attribute_conflicts=None,
     staged_closures=None,
+    ref_ops=None,
     strategy=None,
     strategy_state=None,
     jira_attr_id=None,
@@ -2297,9 +2499,11 @@ async def _apply_reference_group(
     Each side is the canonical set of linked target Jira ids: a local ref maps
     through ``jira_by_core``; an unlinked Core target counts as its Core id, so it
     can never equal a Jira id. ``desired`` is the remote ``(jira id, Core id)``
-    list preserving multiplicity. Plain SDK create/delete is enough for replay
-    safety: a replayed create is already visible in the local group, so the
-    multiset difference is empty (no D-12 key needed).
+    list preserving multiplicity. The convergence appends explicit ``ObjectRefOp``
+    entries to the caller's ``ref_ops`` instead of writing here: one composite
+    ``apply_object_changes`` call per from-object commits them. Replay safety is
+    unchanged by that move: a replayed create is already visible in the local
+    group, so the multiset difference is empty (no D-12 key needed).
     """
     if staged_attribute_baselines is None:
         staged_attribute_baselines = []
@@ -2307,6 +2511,8 @@ async def _apply_reference_group(
         staged_attribute_conflicts = []
     if staged_closures is None:
         staged_closures = []
+    if ref_ops is None:
+        ref_ops = []
     local = await _load_object_refs(
         session, source_id, from_object_id, attribute_name
     )
@@ -2403,19 +2609,18 @@ async def _apply_reference_group(
         if match is not None:
             remaining.remove(match)
             continue
-        await create_object_ref(
-            ctx,
-            ObjectRefCreate(
-                from_object_id=from_object_id,
+        ref_ops.append(
+            ObjectRefOp(
+                op="create",
                 to_object_id=target_id,
                 object_type_id=object_type_id,
                 source_id=source_id,
                 from_attribute_name=attribute_name,
-            ),
+            )
         )
         created += 1
     for row in remaining:
-        await delete_object_ref(ctx, row["id"])
+        ref_ops.append(ObjectRefOp(op="delete", object_ref_id=row["id"]))
         deleted += 1
     if remote_set is not None:
         staged_attribute_baselines.append((from_object_id, ota_id, remote_set))
@@ -2451,8 +2656,13 @@ async def reconcile_references(
 
     At ``both`` each group merges three-way against its attribute baseline; at
     ``pull`` Jira's targets are forced; a group with no baseline follows 293
-    (Jira wins). Attribute baselines, reference conflicts and conflict closures
-    are staged in one plugin transaction after the SDK ref writes.
+    (Jira wins). Each from-object's groups collect explicit ``ObjectRefOp``
+    entries and ONE composite ``apply_object_changes`` call applies them, so an
+    object whose groups all decide ``no_op``/``keep_local``/``conflict`` issues
+    no call at all. A ``CoreDataError`` records one skip row for that object and
+    drops only its effects; the rest of the pass continues. Attribute baselines,
+    reference conflicts and conflict closures are staged in one plugin
+    transaction after the composite writes.
     """
     await store.assert_live_binding()
     targets = await load_source_object_links(
@@ -2465,6 +2675,7 @@ async def reconcile_references(
     created = 0
     deleted = 0
     deferred = 0
+    skipped = 0
     deferred_types: set[str] = set()
     staged_attribute_baselines: list[tuple] = []
     staged_attribute_conflicts: list[dict] = []
@@ -2517,6 +2728,15 @@ async def reconcile_references(
             attribute_baselines = await load_attribute_baselines(
                 session, from_object_id
             )
+            # The object's groups decide first; its ONE composite reference
+            # write and its write-back follow, so a failure drops exactly this
+            # object's effects and leaves the rest of the pass untouched.
+            object_staged_baselines: list[tuple] = []
+            object_staged_conflicts: list[dict] = []
+            object_staged_closures: list[dict] = []
+            object_ref_ops: list[ObjectRefOp] = []
+            object_created = 0
+            object_deleted = 0
             # D-05/D-10: the Source default strategy also governs reference
             # conflicts this run newly detects; prefer_local collects ONE
             # write-back PUT for this object, flushed after its groups.
@@ -2535,7 +2755,7 @@ async def reconcile_references(
                     "connection_id": connection_id,
                     "task_id": task_id,
                     "staged_baselines": [],
-                    "staged_attribute_baselines": staged_attribute_baselines,
+                    "staged_attribute_baselines": object_staged_baselines,
                 }
             for attribute_name, ota_id, direction, desired, jira_attr_id in groups:
                 group_created, group_deleted = await _apply_reference_group(
@@ -2551,19 +2771,49 @@ async def reconcile_references(
                     jira_by_core=jira_by_core,
                     attribute_baseline=attribute_baselines.get(ota_id),
                     pending=(pending or {}).get(ota_id),
-                    staged_attribute_baselines=staged_attribute_baselines,
-                    staged_attribute_conflicts=staged_attribute_conflicts,
-                    staged_closures=staged_closures,
+                    staged_attribute_baselines=object_staged_baselines,
+                    staged_attribute_conflicts=object_staged_conflicts,
+                    staged_closures=object_staged_closures,
+                    ref_ops=object_ref_ops,
                     strategy=source_strategy,
                     strategy_state=strategy_state,
                     jira_attr_id=jira_attr_id,
                 )
-                created += group_created
-                deleted += group_deleted
+                object_created += group_created
+                object_deleted += group_deleted
+            if object_ref_ops:
+                try:
+                    await apply_object_changes(
+                        ctx,
+                        _object_changes_request(
+                            object_id=from_object_id, refs=object_ref_ops
+                        ),
+                    )
+                except (CoreDataError, JiraPullItemError) as exc:
+                    # Isolated reference failure: one committed skip row, this
+                    # object's refs, baselines, conflicts, closures and
+                    # write-back dropped, the rest of the pass continues. The
+                    # builder's own DTO bounds arrive here as JiraPullItemError.
+                    await _record_skipped_entry(
+                        session,
+                        connection_id=connection_id,
+                        task_id=task_id,
+                        entity_type="object",
+                        entity_id=str(jira_object_id),
+                        category=_skip_category(exc),
+                        fault=exc,
+                    )
+                    skipped += 1
+                    continue
             if strategy_state is not None and strategy_state["write_back"]:
                 await _flush_write_back(ctx, session, strategy_state)
+            staged_attribute_baselines.extend(object_staged_baselines)
+            staged_attribute_conflicts.extend(object_staged_conflicts)
+            staged_closures.extend(object_staged_closures)
+            created += object_created
+            deleted += object_deleted
     # The reference pass runs outside any page: commit its baselines, conflicts
-    # and closures in one plugin transaction after the SDK ref writes.
+    # and closures in one plugin transaction after the composite writes.
     await commit_attribute_effects(
         session,
         connection_id=connection_id,
@@ -2577,6 +2827,7 @@ async def reconcile_references(
         "created": created,
         "deleted": deleted,
         "deferred": deferred,
+        "skipped": skipped,
         "deferred_types": deferred_types,
     }
 
@@ -2687,6 +2938,19 @@ async def run_pull(ctx, task_id, **kwargs: Any) -> dict:
     source_id = task.source_id
     if source_id is None:
         raise PluginTaskError("A Jira sync pull requires a Source scope.")
+
+    # Read ONCE per run, from the environment only (see ``_KILL_ENV``). Any other
+    # value is ignored silently, so an ordinary run cannot be told apart from one
+    # on a machine that happens to carry a stray variable.
+    kill_after = os.environ.get(_KILL_ENV)
+    if kill_after not in ("object", "page"):
+        kill_after = None
+    else:
+        logger.warning(
+            "%s=%s honoured: this process terminates deliberately (test-only switch)",
+            _KILL_ENV,
+            kill_after,
+        )
 
     selected_schema_id = task.schema_id
     jira_schema_id = kwargs.get("jira_schema_id")
@@ -3015,6 +3279,12 @@ async def run_pull(ctx, task_id, **kwargs: Any) -> dict:
                                 # total is validated, so no percent is emitted —
                                 # the page step carries ``processed/–`` (D-08/D-09).
                                 await ctx.report_progress(processed_objects=processed)
+                                if kill_after == "object":
+                                    # Deliberate, immediate death: the Core object
+                                    # commit is durable, the page (link + checkpoint)
+                                    # is not. ``os._exit`` runs no ``finally`` and
+                                    # flushes nothing — a crash, not a shutdown.
+                                    os._exit(_KILL_EXIT_CODE)
 
                             # D-03: one plugin transaction commits the page's links,
                             # baselines, conflicts, seen ids, retry list and
@@ -3036,6 +3306,11 @@ async def run_pull(ctx, task_id, **kwargs: Any) -> dict:
                                 run_started_at=run_started_at,
                                 task_id=task_id,
                             )
+                            if kill_after == "page":
+                                # The page (link + checkpoint) is committed; the
+                                # step report is not. Same deliberate, immediate
+                                # death as the object point above.
+                                os._exit(_KILL_EXIT_CODE)
                             # D-08/D-10: a free-form, bounded page step naming the
                             # ObjectType and page plus the monotone processed count
                             # (`processed/–`; no percent without a reliable
@@ -3111,10 +3386,14 @@ async def run_pull(ctx, task_id, **kwargs: Any) -> dict:
                         source_id=source_id,
                         connection_id=connection["connection_id"],
                     )
-                # The terminal skip count spans the object pass and the optional
-                # media pass; every skipped entry already has its own durable
-                # audit row (D-06/D-11).
-                skipped_total = skipped_count + int(media_result.get("failed", 0))
+                # The terminal skip count spans the object pass, the reference
+                # pass and the optional media pass; every skipped entry already
+                # has its own durable audit row (D-06/D-11).
+                skipped_total = (
+                    skipped_count
+                    + int(reference_result.get("skipped", 0))
+                    + int(media_result.get("failed", 0))
+                )
             except JiraPullAuthError as exc:
                 # A rejected credential (401) or forbidden read (403) is fatal in
                 # every mode: never recorded as a skipped item, never an override

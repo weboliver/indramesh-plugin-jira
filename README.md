@@ -7,7 +7,7 @@ and an audit trail.
 ## Install
 
 The plugin is distributed as its own repository and installed into a running IndraMesh Core stack.
-**Requires IndraMesh Core 1.0.0 or later** (plugin API `1.0.0`). It is a read-only mirror of the
+**Requires IndraMesh Core 1.0.2 or later** (plugin API `1.0.0`). It is a read-only mirror of the
 maintainer's develop repository, so it is **not standalone buildable** today — the plugin SDK ships
 in a later release; the committed frontend bundle in this repository is the supported distribution
 format.
