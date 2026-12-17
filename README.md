@@ -7,10 +7,12 @@ and an audit trail.
 ## Install
 
 The plugin is distributed as its own repository and installed into a running IndraMesh Core stack.
-**Requires IndraMesh Core 1.0.2 or later** (plugin API `1.0.0`). It is a read-only mirror of the
-maintainer's develop repository, so it is **not standalone buildable** today — the plugin SDK ships
-in a later release; the committed frontend bundle in this repository is the supported distribution
-format.
+**Requires IndraMesh Core 1.0.3 or later** (plugin API `1.0.3`). The schema settings show Jira as a
+tab named "Jira Sync", so opening a schema's settings sends no Jira request until the tab is
+opened. The object view shows the Jira section on demand, behind a "Jira" button under the object
+name. It is a read-only mirror of the maintainer's develop repository, so it is
+**not standalone buildable** today — the plugin SDK ships in a later release; the committed
+frontend bundle in this repository is the supported distribution format.
 
 **Compose stack** — from the Core checkout root:
 
@@ -107,7 +109,11 @@ Bundle `static/jira.js`; eight extension points: `pages`, `navItems`, `taskForms
 `connectorConfigEditors`, `schemaSettingsSections`, `objectTypeSettingsSections`,
 `objectDetailSections`, `itemBadges`. Delivery uses the standard plugin mount over the read-only
 `./plugins` mount (Compose) or the plugins PVC (k8s); the plugin's migration chain runs as the
-restricted role before the workloads serve it.
+restricted role before the workloads serve it. `schemaSettingsSections` declares
+`presentation: 'tab'` under the label "Jira Sync", so the section becomes a schema settings tab
+that mounts only when opened; `objectDetailSections` declares `presentation: 'on-demand'`, and
+the attribute badges declare `revealWith: 'jira-object-sync'`, so they appear only while the
+section is open.
 
 ## License
 

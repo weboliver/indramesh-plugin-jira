@@ -1118,7 +1118,13 @@ async def resolve_conflict(
     # imports ``.conflicts`` at module level, so a module-level import of
     # ``.outbound`` here (which imports ``.connections``) would close the cycle
     # ``conflicts -> outbound -> connections -> conflicts``.
-    await _guard_pat_target(session, kind=expect, endpoint_id=endpoint_id)
+    #
+    # The guard returns the pin; ``resolve_conflict_route`` passes only the
+    # zero-arg test seam, so the composition lives here, where ``expect`` and
+    # ``endpoint_id`` are derived from the LOCKED conflict row (the route does
+    # not have them, and a second query there would duplicate logic and race the
+    # lock).
+    pinned = await _guard_pat_target(session, kind=expect, endpoint_id=endpoint_id)
 
     if row["object_type_attribute_id"] is None:
         raise HTTPException(409, "The conflict carries no attribute anchor.")
@@ -1180,6 +1186,7 @@ async def resolve_conflict(
         source_id=source_id,
     )
 
+    transport = transport or pinned
     client = JiraPullClient(
         base_url=source_conn["base_url"],
         pat=account["token"],

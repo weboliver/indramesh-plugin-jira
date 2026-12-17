@@ -2988,13 +2988,17 @@ async def run_pull(ctx, task_id, **kwargs: Any) -> dict:
             # SESS-07 (D-06): the URL about to receive the PAT is re-vetted
             # against a FRESH answer on every request, because the save-time
             # answer can be stale. Reads the Source row's own URL and flag, so a
-            # first bind is covered as well.
-            await assert_target_allowed(session, kind="source", endpoint_id=source_id)
+            # first bind is covered as well. OPS-05: the returned transport dials
+            # exactly that answer set; the zero-arg seam only swaps it in tests.
+            pinned = await assert_target_allowed(
+                session, kind="source", endpoint_id=source_id
+            )
+            transport = _make_transport() or pinned
 
             client = JiraPullClient(
                 base_url=connection["core_source_url"],
                 pat=pat,
-                transport=_make_transport(),
+                transport=transport,
             )
             try:
                 scopes = await _resolve_scopes(

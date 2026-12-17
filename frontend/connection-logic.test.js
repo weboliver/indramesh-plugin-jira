@@ -9,7 +9,11 @@ import {
   CONNECTION_TEST_CATEGORIES,
   CONFLICT_STRATEGIES,
   canRunConnectionTest,
+  INTERNAL_ADDRESS_CATEGORY,
+  connectionTestFailureCategory,
   connectionTestKey,
+  rebindFailureCategory,
+  rebindResultKey,
   decideConnectionWrite,
   defaultAccountSelection,
   hasUnsavedUrlChange,
@@ -113,6 +117,10 @@ test('never writes when the Core URL changed in this save (the binding is becomi
 test('detects an unsaved URL edit against the saved record URL (R2-05)', () => {
   assert.equal(hasUnsavedUrlChange({ draftUrl: ' https://a.example ', savedUrl: 'https://a.example' }), false)
   assert.equal(hasUnsavedUrlChange({ draftUrl: '', savedUrl: '' }), false)
+  assert.equal(hasUnsavedUrlChange({ draftUrl: 'http://jira:8080/', savedUrl: 'http://jira:8080' }), false)
+  assert.equal(hasUnsavedUrlChange({ draftUrl: 'HTTP://Jira:8080/jira/', savedUrl: 'http://jira:8080/jira' }), false)
+  assert.equal(hasUnsavedUrlChange({ draftUrl: 'http://jira:8081', savedUrl: 'http://jira:8080' }), true)
+  assert.equal(hasUnsavedUrlChange({ draftUrl: 'http://jira:8080/other', savedUrl: 'http://jira:8080' }), true)
   assert.equal(hasUnsavedUrlChange({ draftUrl: 'https://b.example', savedUrl: 'https://a.example' }), true)
   assert.equal(hasUnsavedUrlChange({ draftUrl: 'https://a.example', savedUrl: '' }), true)
   assert.equal(hasUnsavedUrlChange({ draftUrl: null, savedUrl: 'https://a.example' }), true)
@@ -188,4 +196,32 @@ test('preselects the stored default account only while it is still eligible (261
   assert.equal(defaultAccountSelection(null, [{ id: 'sa-1' }]), 'sa-1')
   assert.equal(defaultAccountSelection('sa-9', [{ id: 'sa-1' }]), 'sa-1')
   assert.equal(defaultAccountSelection(null, []), '')
+})
+
+test('an internal-address refusal gets its own outcome, everything else stays generic', () => {
+  const refusal = {
+    response: { status: 422, data: { detail: 'outbound URL refused: the URL targets a non-public address' } },
+  }
+  assert.equal(connectionTestFailureCategory(refusal), INTERNAL_ADDRESS_CATEGORY)
+  assert.equal(connectionTestKey(INTERNAL_ADDRESS_CATEGORY), 'connector.result_internal_address')
+  assert.equal(
+    connectionTestFailureCategory({ response: { status: 422, data: { detail: 'Only digits are allowed.' } } }),
+    'error',
+  )
+  assert.equal(connectionTestFailureCategory({ response: { status: 409, data: { detail: 'x' } } }), 'error')
+  assert.equal(connectionTestFailureCategory(new Error('network down')), 'error')
+  assert.equal(CONNECTION_TEST_CATEGORIES.includes(INTERNAL_ADDRESS_CATEGORY), false)
+})
+
+test('re-bind outcomes map to their own copy and request refusals are named', () => {
+  assert.equal(rebindResultKey('ok'), 'connector.rebind_ok')
+  assert.equal(rebindResultKey('mismatch'), 'connector.rebind_mismatch')
+  assert.equal(rebindResultKey('whatever'), 'connector.rebind_error')
+  assert.equal(rebindFailureCategory({ response: { status: 422, data: { detail: 'Select a service account to check the new address.' } } }), 'needs_account')
+  assert.equal(rebindFailureCategory({ response: { status: 404, data: { detail: 'x' } } }), 'account_unavailable')
+  assert.equal(
+    rebindFailureCategory({ response: { status: 422, data: { detail: 'outbound URL refused: the URL targets a non-public address' } } }),
+    INTERNAL_ADDRESS_CATEGORY,
+  )
+  assert.equal(rebindFailureCategory(new Error('x')), 'error')
 })

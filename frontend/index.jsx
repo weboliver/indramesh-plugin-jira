@@ -86,9 +86,10 @@ export default {
   schemaSettingsSections: [
     {
       id: 'jira-schema-sync',
-      label: 'Jira sync',
-      labelKey: 'section.schema.title',
+      label: 'Jira Sync',
+      labelKey: 'section.schema.tab',
       permission: 'sync:read',
+      presentation: 'tab',
       component: JiraSchemaSection,
     },
   ],
@@ -106,6 +107,7 @@ export default {
       id: 'jira-object-sync',
       label: 'Jira',
       permission: 'sync:read',
+      presentation: 'on-demand',
       component: JiraObjectSection,
     },
   ],
@@ -128,10 +130,11 @@ export default {
     },
     {
       // S6: attribute pull-only hint, permissioned and shown only while the
-      // object is linked and attached.
+      // Jira section is open on an object that is linked and attached.
       id: 'jira-attribute-badges',
       kinds: ['attribute'],
       permission: 'sync:read',
+      revealWith: 'jira-object-sync',
       resolve: resolveJiraAttributeBadges,
     },
   ],

@@ -1948,15 +1948,17 @@ async def run_push(ctx, task_id, **kwargs: Any) -> dict:
 
             # SESS-07 (D-06): the Target URL about to receive the PAT is re-vetted
             # against a fresh answer on every run, and reads the Target row's own
-            # current URL and flag.
-            await assert_target_allowed(
+            # current URL and flag. OPS-05: the returned transport dials exactly
+            # that answer set; the zero-arg seam only swaps it in tests.
+            pinned = await assert_target_allowed(
                 session, kind="target", endpoint_id=target_id
             )
+            transport = _make_transport() or pinned
 
             client = JiraPullClient(
                 base_url=scope["target_url"],
                 pat=pat,
-                transport=_make_transport(),
+                transport=transport,
             )
             counters = PushCounters()
             try:
