@@ -79,13 +79,57 @@ export function defaultAccountSelection(defaultAccountId, accounts = []) {
 
 // R2-05: the editor compares the modal's current (unsaved) URL field with the
 // saved record URL so it can say which address the test actually probes.
+// Mirrors the server's endpoint comparison (Core endpoint_url, plugin
+// normalize_url): scheme/host case, trailing slashes, blanks and the fragment
+// are cosmetic and do not change the endpoint.
+export function canonicalEndpointUrl(url) {
+  const text = String(url ?? '').trim()
+  if (!text) return ''
+  try {
+    const parsed = new URL(text)
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, '')}${parsed.search}`
+  } catch {
+    return text
+  }
+}
+
 export function hasUnsavedUrlChange({ draftUrl = '', savedUrl = '' } = {}) {
-  return String(draftUrl ?? '').trim() !== String(savedUrl ?? '').trim()
+  return canonicalEndpointUrl(draftUrl) !== canonicalEndpointUrl(savedUrl)
 }
 
 // D-06: each server category has its own visible copy; an unrecognised category
 // falls back to the generic error line rather than showing nothing.
+// Client-only outcome for Core's fixed SESS-07 refusal of an internal address
+// (outbound_url_guard `address` reason): the test never reached Jira, and the
+// fix is the endpoint's "Allow an internal address" waiver, not the token.
+export const INTERNAL_ADDRESS_CATEGORY = 'internal_address'
+const INTERNAL_ADDRESS_REFUSAL = 'outbound URL refused: the URL targets a non-public address'
+
+export function connectionTestFailureCategory(error) {
+  const status = error?.response?.status
+  const detail = error?.response?.data?.detail
+  return status === 422 && detail === INTERNAL_ADDRESS_REFUSAL ? INTERNAL_ADDRESS_CATEGORY : 'error'
+}
+
+// Core 1.0.3 re-bind outcomes (rebind.py REBIND_CATEGORIES) plus the two
+// request-level refusals the editor explains: no account picked (422) and an
+// account without a usable token for this endpoint (404).
+export const REBIND_CATEGORIES = ['ok', 'mismatch', 'auth', 'permission', 'network', 'error']
+
+export function rebindResultKey(category) {
+  return REBIND_CATEGORIES.includes(category) ? `connector.rebind_${category}` : 'connector.rebind_error'
+}
+
+export function rebindFailureCategory(error) {
+  const status = error?.response?.status
+  if (connectionTestFailureCategory(error) === INTERNAL_ADDRESS_CATEGORY) return INTERNAL_ADDRESS_CATEGORY
+  if (status === 422) return 'needs_account'
+  if (status === 404) return 'account_unavailable'
+  return 'error'
+}
+
 export function connectionTestKey(category) {
+  if (category === INTERNAL_ADDRESS_CATEGORY) return 'connector.result_internal_address'
   return CONNECTION_TEST_CATEGORIES.includes(category)
     ? `connector.result_${category}`
     : 'connector.result_error'

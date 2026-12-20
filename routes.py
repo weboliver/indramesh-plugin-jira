@@ -58,11 +58,13 @@ from .connections import (
     JIRA_UNREACHABLE,
     count_destination_object_types,
     get_connection,
+    load_endpoint_target,
     load_schema_sync_status,
     run_connection_test,
     upsert_connection,
 )
-from .link_guard import is_stale_binding
+from .link_guard import is_stale_binding, normalize_url
+from .rebind import load_linked_inventory, restamp_connection, verify_same_instance
 from .outbound import assert_target_allowed
 from .system_attributes import is_jira_metadata
 from .links import (
@@ -475,6 +477,57 @@ _ADOPT_DEFAULT_ACCOUNT_SQL = text(
 )
 
 
+class ConnectionRebindRequest(BaseModel):
+    """The re-bind body: the bound account that checks a linked connection."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    service_account_id: uuid.UUID | None = None
+
+
+async def _rebind(session, *, kind, endpoint_id, payload, user) -> dict:
+    """Re-bind a stale connection to the endpoint's current URL (Core 1.0.3).
+
+    The outbound guard runs before any PAT is sent; a connection with links is
+    only re-stamped once the new address serves the same linked Jira schemas.
+    """
+    connection = await get_connection(session, kind=kind, endpoint_id=endpoint_id)
+    if connection is None:
+        raise HTTPException(404, f"This {kind} has no Jira connection.")
+    if connection["binding"] == "live":
+        raise HTTPException(409, "This Jira connection is already bound to the current address.")
+    pinned = await _guard_pat_target(session, kind=kind, endpoint_id=endpoint_id)
+    transport = _make_transport() or pinned
+    endpoint = await load_endpoint_target(session, kind=kind, endpoint_id=endpoint_id)
+    verified_url = normalize_url(endpoint["url"]) if endpoint is not None else None
+    if verified_url is None:
+        raise HTTPException(422, f"The {kind} URL is not a valid http(s) URL.")
+    inventory = await load_linked_inventory(session, connection["id"])
+    if inventory:
+        if payload.service_account_id is None:
+            raise HTTPException(
+                422, "Select a service account to check the new address."
+            )
+        account = await _load_account(
+            session, payload.service_account_id, expect=kind, endpoint_id=endpoint_id
+        )
+        category = await verify_same_instance(
+            verified_url, account["token"], inventory, transport=transport
+        )
+        if category != "ok":
+            return {"rebound": False, "category": category, "connection": connection}
+    rebound = await restamp_connection(
+        session,
+        kind=kind,
+        endpoint_id=endpoint_id,
+        connection=connection,
+        verified_url=verified_url,
+        actor_id=getattr(user, "id", None),
+    )
+    await session.commit()
+    return {"rebound": True, "category": "ok", "connection": rebound}
+
+
 class ConnectionTestRequest(BaseModel):
     """The connection-test body: which bound account to use and an optional schema."""
 
@@ -566,16 +619,25 @@ async def _live_base_url(session, *, kind, endpoint_id) -> str:
     return connection["base_url"]
 
 
-async def _guard_pat_target(session, *, kind, endpoint_id) -> None:
-    """Refuse a request that would send the PAT to a non-vetted host (SESS-07).
+async def _guard_pat_target(
+    session, *, kind, endpoint_id
+) -> httpx.AsyncBaseTransport | None:
+    """Vet the endpoint and return its pinned transport (SESS-07, OPS-05).
 
     The one HTTP mapping for the connect-time outbound gate: the plugin helper
     raises the bounded ``PluginTaskError`` reason (never the URL), and every
     dialling route reports it as 422 through here so exactly one translation
     exists. A missing endpoint row is a refusal, never a pass.
+
+    The returned transport dials exactly the address the guard vetted; the
+    caller composes ``_make_transport() or pinned`` and passes the result to its
+    client, so a test mock still wins. ``None`` means "no pin" (a waived
+    endpoint or an IP-literal URL).
     """
     try:
-        await assert_target_allowed(session, kind=kind, endpoint_id=endpoint_id)
+        return await assert_target_allowed(
+            session, kind=kind, endpoint_id=endpoint_id
+        )
     except PluginTaskError as exc:
         raise HTTPException(422, str(exc)) from None
 
@@ -639,16 +701,18 @@ def _project_schemas(payload) -> list[dict]:
     return items
 
 
-async def _list_jira_schemas(base_url: str, token: str) -> list[dict]:
+async def _list_jira_schemas(
+    base_url: str, token: str, *, transport=None
+) -> list[dict]:
     """Read the Jira schema list for an already-vetted ``base_url``.
 
     ``base_url`` must already have passed ``assert_target_allowed`` (through
     ``_guard_pat_target``) at the caller — ``list_source_schemas`` and
-    ``list_target_schemas`` do that immediately before the call. This helper
-    carries no endpoint id, so it cannot guard itself; never call it with an
-    unguarded URL.
+    ``list_target_schemas`` do that immediately before the call and pass the
+    returned pin as ``transport``. This helper carries no endpoint id, so it
+    cannot guard itself; never call it with an unguarded URL.
     """
-    client = JiraPullClient(base_url=base_url, pat=token, transport=_make_transport())
+    client = JiraPullClient(base_url=base_url, pat=token, transport=transport)
     try:
         payload = await client.get_schemas()
     finally:
@@ -757,10 +821,13 @@ def register_jira_routes(ctx) -> APIRouter:
             # SESS-07: guard the URL ``_list_jira_schemas`` is about to dial. That
             # helper takes only ``(base_url, token)``, so it cannot guard itself —
             # every caller does, immediately before the call.
-            await _guard_pat_target(session, kind="source", endpoint_id=source_id)
+            pinned = await _guard_pat_target(
+                session, kind="source", endpoint_id=source_id
+            )
+            transport = _make_transport() or pinned
             try:
                 schemas = await _list_jira_schemas(
-                    source["source_url"], account["token"]
+                    source["source_url"], account["token"], transport=transport
                 )
             except JiraPullAuthError as exc:
                 raise HTTPException(502, f"Jira authentication failed ({exc.status_code}).") from None
@@ -843,11 +910,14 @@ def register_jira_routes(ctx) -> APIRouter:
             # SESS-07: the Source row's own current URL, vetted before it receives
             # the PAT. ``_live_base_url`` above already refused a repointed Source,
             # so for a live binding the guarded host is the dialled host.
-            await _guard_pat_target(session, kind="source", endpoint_id=source_id)
+            pinned = await _guard_pat_target(
+                session, kind="source", endpoint_id=source_id
+            )
+            transport = _make_transport() or pinned
             client = JiraPullClient(
                 base_url=source["source_url"],
                 pat=account["token"],
-                transport=_make_transport(),
+                transport=transport,
             )
             try:
                 await client.get_schema(payload.jira_schema_id)
@@ -932,10 +1002,13 @@ def register_jira_routes(ctx) -> APIRouter:
             )
             # SESS-07: same guard for the Target's schema list (see the Source
             # handler): ``_list_jira_schemas`` cannot guard itself.
-            await _guard_pat_target(session, kind="target", endpoint_id=target_id)
+            pinned = await _guard_pat_target(
+                session, kind="target", endpoint_id=target_id
+            )
+            transport = _make_transport() or pinned
             try:
                 schemas = await _list_jira_schemas(
-                    target["target_url"], account["token"]
+                    target["target_url"], account["token"], transport=transport
                 )
             except JiraPullAuthError as exc:
                 raise HTTPException(502, f"Jira authentication failed ({exc.status_code}).") from None
@@ -1162,7 +1235,10 @@ def register_jira_routes(ctx) -> APIRouter:
             # internally is refused (422) rather than dialled. For a live binding
             # ``_live_base_url`` returns ``normalize_url(<source_url>)``, i.e. the
             # same host this guard just resolved — the guarded URL is the dialled one.
-            await _guard_pat_target(session, kind="source", endpoint_id=source_id)
+            pinned = await _guard_pat_target(
+                session, kind="source", endpoint_id=source_id
+            )
+            transport = _make_transport() or pinned
             base_url = await _live_base_url(
                 session, kind="source", endpoint_id=source_id
             )
@@ -1170,7 +1246,7 @@ def register_jira_routes(ctx) -> APIRouter:
                 base_url,
                 account["token"],
                 jira_schema_id=payload.jira_schema_id,
-                transport=_make_transport(),
+                transport=transport,
             )
 
     @router.get(
@@ -1265,7 +1341,10 @@ def register_jira_routes(ctx) -> APIRouter:
                 expect="target",
                 endpoint_id=target_id,
             )
-            await _guard_pat_target(session, kind="target", endpoint_id=target_id)
+            pinned = await _guard_pat_target(
+                session, kind="target", endpoint_id=target_id
+            )
+            transport = _make_transport() or pinned
             base_url = await _live_base_url(
                 session, kind="target", endpoint_id=target_id
             )
@@ -1273,7 +1352,50 @@ def register_jira_routes(ctx) -> APIRouter:
                 base_url,
                 account["token"],
                 jira_schema_id=payload.jira_schema_id,
-                transport=_make_transport(),
+                transport=transport,
+            )
+
+    @router.post(
+        "/connections/source/{source_id}/rebind",
+        dependencies=[Depends(require_permission("sync", "trigger"))],
+    )
+    async def rebind_source_connection(
+        source_id: uuid.UUID,
+        payload: ConnectionRebindRequest,
+        user=Depends(require_permission("sync", "trigger")),
+    ):
+        async with ctx.db() as session:
+            if not await check_record_permission(user, "source", source_id, "write"):
+                raise HTTPException(
+                    403, "Record-level permission denied for this Source."
+                )
+            source = (
+                await session.execute(_SOURCE_SQL, {"id": str(source_id)})
+            ).mappings().first()
+            if source is None or source["type"] != "jira":
+                raise HTTPException(404, "JIRA source not found")
+            return await _rebind(
+                session, kind="source", endpoint_id=source_id, payload=payload, user=user
+            )
+
+    @router.post(
+        "/connections/target/{target_id}/rebind",
+        dependencies=[Depends(require_permission("sync", "trigger"))],
+    )
+    async def rebind_target_connection(
+        target_id: uuid.UUID,
+        payload: ConnectionRebindRequest,
+        user=Depends(require_permission("sync", "trigger")),
+    ):
+        async with ctx.db() as session:
+            target = (
+                await session.execute(_TARGET_SQL, {"id": str(target_id)})
+            ).mappings().first()
+            if target is None or target["connector_type"] != "jira":
+                raise HTTPException(404, "Jira target not found")
+            await _assert_target_record_permission(user, target, action="write")
+            return await _rebind(
+                session, kind="target", endpoint_id=target_id, payload=payload, user=user
             )
 
     @router.get(
@@ -1321,13 +1443,16 @@ def register_jira_routes(ctx) -> APIRouter:
             # SESS-07: the export pre-check sends the PAT to the Target URL, so it
             # is vetted here; ``count_destination_object_types`` takes no endpoint
             # id and cannot guard itself.
-            await _guard_pat_target(session, kind="target", endpoint_id=target_id)
+            pinned = await _guard_pat_target(
+                session, kind="target", endpoint_id=target_id
+            )
+            transport = _make_transport() or pinned
             try:
                 result = await count_destination_object_types(
                     target["target_url"],
                     account["token"],
                     jira_schema_id,
-                    transport=_make_transport(),
+                    transport=transport,
                 )
             except JiraPullAuthError as exc:
                 raise HTTPException(
@@ -1430,7 +1555,7 @@ def register_jira_routes(ctx) -> APIRouter:
                     version=payload.version,
                     service_account_id=payload.service_account_id,
                     user=user,
-                    transport=_make_transport(),
+                    transport=_make_transport(),  # pin-composed-by-callee: resolve_conflict composes it
                 )
             except HTTPException:
                 raise

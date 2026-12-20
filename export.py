@@ -498,15 +498,18 @@ async def run_export(ctx, task_id, **kwargs: Any) -> dict:  # noqa: ARG001
             # SESS-07 (D-06): the Target URL about to receive the PAT is re-vetted
             # against a fresh answer on every export, reading the Target row's own
             # current URL and its flag. It runs before ``client`` exists, so a
-            # refused export dials nothing and writes nothing.
-            await assert_target_allowed(
+            # refused export dials nothing and writes nothing. OPS-05: the
+            # returned transport dials exactly that answer set; the zero-arg seam
+            # only swaps it in tests.
+            pinned = await assert_target_allowed(
                 session, kind="target", endpoint_id=target_id
             )
+            transport = _make_transport() or pinned
 
             client = JiraPullClient(
                 base_url=scope["target_url"],
                 pat=pat,
-                transport=_make_transport(),
+                transport=transport,
             )
             counters = PushCounters()
             try:
